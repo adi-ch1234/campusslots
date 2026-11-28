@@ -54,9 +54,14 @@ func run() error {
 	workshopRepo := repository.NewWorkshopRepository(pgPool)
 	workshopCache := repository.NewWorkshopCache(redisClient)
 	workshopSvc := service.NewWorkshopService(workshopRepo, workshopCache, logger)
+
+	registrationRepo := repository.NewRegistrationRepository(pgPool)
+	registrationSvc := service.NewRegistrationService(registrationRepo, workshopSvc)
+
 	workshopHandler := handler.NewWorkshopHandler(workshopSvc, logger)
 	healthHandler := handler.NewHealthHandler(pgPool)
-	router := handler.NewRouter(logger, cfg.RequestTimeout, healthHandler, workshopHandler)
+	registrationHandler := handler.NewRegistrationHandler(registrationSvc, logger)
+	router := handler.NewRouter(logger, cfg.RequestTimeout, healthHandler, workshopHandler, registrationHandler)
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,
