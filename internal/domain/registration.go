@@ -19,6 +19,7 @@ type Registration struct {
 
 // RegisterInput holds the fields required to attempt a workshop registration.
 type RegisterInput struct {
-	StudentID  int64
-	WorkshopID int64
+	StudentID      int64
+	WorkshopID     int64
+	IdempotencyKey string
 }
