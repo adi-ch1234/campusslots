@@ -68,7 +68,13 @@ func (r *RegistrationRepository) Register(ctx context.Context, input domain.Regi
 	err = tx.QueryRow(ctx, claimSeatQuery, input.WorkshopID).Scan(&remainingSeats)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.Registration{}, false, r.classifyClaimFailure(ctx, tx, input.WorkshopID)
+			_ = tx.Rollback(ctx)
+			if input.IdempotencyKey != "" {
+				if existing, found, lookupErr := r.lookupIdempotencyKey(ctx, input.IdempotencyKey, reqHash); lookupErr != nil || found {
+					return existing, false, lookupErr
+				}
+			}
+			return domain.Registration{}, false, r.classifyClaimFailure(ctx, input.WorkshopID)
 		}
 		return domain.Registration{}, false, fmt.Errorf("claim seat for workshop %d: %w", input.WorkshopID, err)
 	}
@@ -166,18 +172,15 @@ func (r *RegistrationRepository) Cancel(ctx context.Context, registrationID int6
 	}
 	defer tx.Rollback(ctx)
 
-	// Step 2: Lock workshops FIRST (same lock ordering as Register) to prevent deadlocks.
-	const releaseSeatQuery = `
-		UPDATE workshops
-		SET available_seats = available_seats + 1
-		WHERE id = $1
-	`
-	if _, err := tx.Exec(ctx, releaseSeatQuery, current.WorkshopID); err != nil {
-		return domain.Registration{}, false, fmt.Errorf("release seat for workshop %d: %w", current.WorkshopID, err)
+	// Step 2: Lock workshops FIRST (same lock order as Register) using FOR UPDATE.
+	// This prevents deadlocks without modifying available_seats prematurely.
+	var lockedWorkshopID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM workshops WHERE id = $1 FOR UPDATE`, current.WorkshopID).Scan(&lockedWorkshopID); err != nil {
+		return domain.Registration{}, false, fmt.Errorf("lock workshop %d for cancel: %w", current.WorkshopID, err)
 	}
 
-	// Step 3: Atomically transition ACTIVE -> CANCELLED. If a concurrent DELETE won the race,
-	// 0 rows are updated and we roll back the tentative seat increment above.
+	// Step 3: Atomically transition ACTIVE -> CANCELLED. Concurrent losers match 0 rows
+	// (pgx.ErrNoRows) and roll back cleanly without ever touching available_seats.
 	const cancelRegQuery = `
 		UPDATE registrations
 		SET status = 'CANCELLED',
@@ -206,6 +209,16 @@ func (r *RegistrationRepository) Cancel(ctx context.Context, registrationID int6
 			return latest, false, nil
 		}
 		return domain.Registration{}, false, fmt.Errorf("cancel registration %d: %w", registrationID, err)
+	}
+
+	// Step 4: Increment available_seats ONLY AFTER Step 3 confirmed we won the transition.
+	const releaseSeatQuery = `
+		UPDATE workshops
+		SET available_seats = available_seats + 1
+		WHERE id = $1
+	`
+	if _, err := tx.Exec(ctx, releaseSeatQuery, current.WorkshopID); err != nil {
+		return domain.Registration{}, false, fmt.Errorf("release seat for workshop %d: %w", current.WorkshopID, err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -317,7 +330,7 @@ func (r *RegistrationRepository) lookupIdempotencyKey(ctx context.Context, key, 
 	return reg, true, nil
 }
 
-func (r *RegistrationRepository) classifyClaimFailure(ctx context.Context, tx pgx.Tx, workshopID int64) error {
+func (r *RegistrationRepository) classifyClaimFailure(ctx context.Context, workshopID int64) error {
 	const checkQuery = `
 		SELECT status, available_seats
 		FROM workshops
@@ -326,7 +339,7 @@ func (r *RegistrationRepository) classifyClaimFailure(ctx context.Context, tx pg
 
 	var status string
 	var available int
-	err := tx.QueryRow(ctx, checkQuery, workshopID).Scan(&status, &available)
+	err := r.pool.QueryRow(ctx, checkQuery, workshopID).Scan(&status, &available)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ErrWorkshopNotFound
