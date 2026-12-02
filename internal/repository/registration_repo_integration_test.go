@@ -61,7 +61,12 @@ func createTestWorkshop(t *testing.T, pool *pgxpool.Pool, title string, capacity
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// Delete child registrations BEFORE deleting the parent workshop (foreign key order).
+		// Delete outbox rows BEFORE deleting registrations, since we match via registrations.id.
+		_, _ = pool.Exec(ctx, `
+			DELETE FROM outbox_events
+			WHERE aggregate_type = $1
+			  AND aggregate_id IN (SELECT id FROM registrations WHERE workshop_id = $2)
+		`, domain.AggregateTypeRegistration, w.ID)
 		_, _ = pool.Exec(ctx, `DELETE FROM registrations WHERE workshop_id = $1`, w.ID)
 		_, _ = pool.Exec(ctx, `DELETE FROM workshops WHERE id = $1`, w.ID)
 	})
@@ -95,12 +100,21 @@ func createTestStudents(t *testing.T, pool *pgxpool.Pool, count int) []int64 {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// Delete child registrations first to satisfy registrations_student_id_fkey,
-		// then remove the temporary test students.
-		_, _ = pool.Exec(ctx, `DELETE FROM registrations WHERE student_id = ANY($1)`, ids)
-		_, _ = pool.Exec(ctx, `DELETE FROM students WHERE id = ANY($1)`, ids)
+		// Delete outbox rows BEFORE deleting registrations, since we match via registrations.id.
+		if _, err := pool.Exec(ctx, `
+			DELETE FROM outbox_events
+			WHERE aggregate_type = $1
+			  AND aggregate_id IN (SELECT id FROM registrations WHERE student_id = ANY($2))
+		`, domain.AggregateTypeRegistration, ids); err != nil {
+			t.Errorf("cleanup outbox_events for test students: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `DELETE FROM registrations WHERE student_id = ANY($1)`, ids); err != nil {
+			t.Errorf("cleanup registrations for test students: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `DELETE FROM students WHERE id = ANY($1)`, ids); err != nil {
+			t.Errorf("cleanup test students: %v", err)
+		}
 	})
-
 	return ids
 }
 
@@ -450,4 +464,96 @@ func TestRegistrationRepo_ConcurrentCancellation(t *testing.T) {
 
 	// Proves available_seats returned to 1 and was NEVER inflated to 2 or rejected by CHECK.
 	assertWorkshopInvariant(t, pool, workshop.ID, seatCapacity, seatCapacity, 0)
+}
+func TestRegistrationRepo_OutboxAtomicity(t *testing.T) {
+	pool := setupTestDB(t)
+	regRepo := NewRegistrationRepository(pool)
+
+	workshop := createTestWorkshop(t, pool, "Outbox Atomicity Workshop", 1)
+	students := createTestStudents(t, pool, 2)
+	studentA, studentB := students[0], students[1]
+
+	idemKey := fmt.Sprintf("test-outbox-idem-%d", time.Now().UnixNano())
+	cleanupIdempotencyKey(t, pool, idemKey)
+
+	// 1. Fresh registration -> must write strictly 1 PENDING registration.created event.
+	reg, created, err := regRepo.Register(context.Background(), domain.RegisterInput{
+		StudentID:      studentA,
+		WorkshopID:     workshop.ID,
+		IdempotencyKey: idemKey,
+	})
+	if err != nil || !created {
+		t.Fatalf("expected fresh registration to succeed: created=%v err=%v", created, err)
+	}
+
+	// 2. Idempotent replay -> must NOT write a second outbox event.
+	replay, created, err := regRepo.Register(context.Background(), domain.RegisterInput{
+		StudentID:      studentA,
+		WorkshopID:     workshop.ID,
+		IdempotencyKey: idemKey,
+	})
+	if err != nil || created || replay.ID != reg.ID {
+		t.Fatalf("expected idempotent replay of reg %d: got id=%d created=%v err=%v", reg.ID, replay.ID, created, err)
+	}
+
+	// 3. Failed registration (workshop is now FULL) -> must NOT write any outbox event.
+	_, _, err = regRepo.Register(context.Background(), domain.RegisterInput{
+		StudentID:  studentB,
+		WorkshopID: workshop.ID,
+	})
+	if !errors.Is(err, domain.ErrWorkshopFull) {
+		t.Fatalf("expected ErrWorkshopFull for studentB, got %v", err)
+	}
+
+	// 4. First cancellation -> must write strictly 1 PENDING registration.cancelled event.
+	_, changed, err := regRepo.Cancel(context.Background(), reg.ID)
+	if err != nil || !changed {
+		t.Fatalf("expected first cancel to succeed: changed=%v err=%v", changed, err)
+	}
+
+	// 5. Repeated cancellation (no-op) -> must NOT write a second cancel event.
+	_, changed, err = regRepo.Cancel(context.Background(), reg.ID)
+	if err != nil || changed {
+		t.Fatalf("expected repeated cancel to be no-op: changed=%v err=%v", changed, err)
+	}
+
+	// Verify exact outbox rows stored for this registration in chronological order.
+	rows, err := pool.Query(context.Background(), `
+		SELECT event_type, status, aggregate_type, aggregate_id
+		FROM outbox_events
+		WHERE aggregate_type = $1 AND aggregate_id = $2
+		ORDER BY id ASC
+	`, domain.AggregateTypeRegistration, reg.ID)
+	if err != nil {
+		t.Fatalf("query outbox_events: %v", err)
+	}
+	defer rows.Close()
+
+	type outboxRow struct {
+		eventType     string
+		status        string
+		aggregateType string
+		aggregateID   int64
+	}
+	var got []outboxRow
+	for rows.Next() {
+		var row outboxRow
+		if err := rows.Scan(&row.eventType, &row.status, &row.aggregateType, &row.aggregateID); err != nil {
+			t.Fatalf("scan outbox row: %v", err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate outbox rows: %v", err)
+	}
+
+	if len(got) != 2 {
+		t.Fatalf("expected strictly 2 outbox events (created + cancelled), got %d: %+v", len(got), got)
+	}
+	if got[0].eventType != domain.EventTypeRegistrationCreated || got[0].status != domain.OutboxStatusPending {
+		t.Errorf("first event mismatch: %+v", got[0])
+	}
+	if got[1].eventType != domain.EventTypeRegistrationCancelled || got[1].status != domain.OutboxStatusPending {
+		t.Errorf("second event mismatch: %+v", got[1])
+	}
 }

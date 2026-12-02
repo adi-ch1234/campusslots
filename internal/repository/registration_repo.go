@@ -7,10 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"time"
 
 	"github.com/adi-ch1234/campusslots/internal/domain"
 )
@@ -145,11 +145,15 @@ func (r *RegistrationRepository) Register(ctx context.Context, input domain.Regi
 		}
 	}
 
-	// Step 4: Commit seat decrement, registration, and idempotency key atomically.
+	// Step 4: Record the registration.created event inside the SAME transaction.
+	if err := insertRegistrationOutboxEvent(ctx, tx, domain.EventTypeRegistrationCreated, reg); err != nil {
+		return domain.Registration{}, false, err
+	}
+
+	// Step 5: Commit seat decrement, registration, idempotency key, and outbox event atomically.
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Registration{}, false, fmt.Errorf("commit registration tx: %w", err)
 	}
-
 	return reg, true, nil
 }
 
@@ -221,6 +225,12 @@ func (r *RegistrationRepository) Cancel(ctx context.Context, registrationID int6
 		return domain.Registration{}, false, fmt.Errorf("release seat for workshop %d: %w", current.WorkshopID, err)
 	}
 
+	// Step 5: Record the registration.cancelled event inside the SAME transaction.
+	if err := insertRegistrationOutboxEvent(ctx, tx, domain.EventTypeRegistrationCancelled, updated); err != nil {
+		return domain.Registration{}, false, err
+	}
+
+	// Step 6: Commit registration cancellation, seat release, and outbox event atomically.
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Registration{}, false, fmt.Errorf("commit cancel tx: %w", err)
 	}
@@ -357,4 +367,42 @@ func (r *RegistrationRepository) classifyClaimFailure(ctx context.Context, works
 func hashRegisterRequest(studentID, workshopID int64) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("student:%d|workshop:%d", studentID, workshopID)))
 	return hex.EncodeToString(sum[:])
+}
+func insertRegistrationOutboxEvent(ctx context.Context, tx pgx.Tx, eventType string, reg domain.Registration) error {
+	occurredAt := reg.CreatedAt
+	if eventType == domain.EventTypeRegistrationCancelled && reg.CancelledAt != nil {
+		occurredAt = *reg.CancelledAt
+	} else if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+
+	payload := domain.RegistrationEventPayload{
+		EventVersion:   1,
+		RegistrationID: reg.ID,
+		WorkshopID:     reg.WorkshopID,
+		StudentID:      reg.StudentID,
+		Status:         reg.Status,
+		OccurredAt:     occurredAt,
+		CancelledAt:    reg.CancelledAt,
+	}
+
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal %s outbox payload: %w", eventType, err)
+	}
+
+	const insertOutboxQuery = `
+		INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, payload)
+		VALUES ($1, $2, $3, $4)
+	`
+	if _, err := tx.Exec(ctx, insertOutboxQuery,
+		domain.AggregateTypeRegistration,
+		reg.ID,
+		eventType,
+		payloadBytes,
+	); err != nil {
+		return fmt.Errorf("insert %s outbox event: %w", eventType, err)
+	}
+
+	return nil
 }
