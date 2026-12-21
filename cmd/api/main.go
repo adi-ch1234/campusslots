@@ -13,6 +13,8 @@ import (
 	"github.com/adi-ch1234/campusslots/internal/config"
 	"github.com/adi-ch1234/campusslots/internal/database"
 	"github.com/adi-ch1234/campusslots/internal/handler"
+	"github.com/adi-ch1234/campusslots/internal/kafka"
+	"github.com/adi-ch1234/campusslots/internal/outbox"
 	"github.com/adi-ch1234/campusslots/internal/repository"
 	"github.com/adi-ch1234/campusslots/internal/service"
 	"github.com/adi-ch1234/campusslots/internal/telemetry"
@@ -61,6 +63,37 @@ func run() error {
 	workshopHandler := handler.NewWorkshopHandler(workshopSvc, logger)
 	healthHandler := handler.NewHealthHandler(pgPool)
 	registrationHandler := handler.NewRegistrationHandler(registrationSvc, logger)
+
+	//kafka part start
+	kafkaProducer, err := kafka.NewProducer(cfg.KafkaBrokers)
+	if err != nil {
+		logger.Error("failed to initialize kafka producer", "error", err)
+		return fmt.Errorf("initialize kafka producer: %w", err)
+	}
+	defer kafkaProducer.Close()
+	outboxRepo := repository.NewOutboxRepository(pgPool)
+	outboxPublisher := outbox.NewPublisher(
+		outboxRepo,
+		kafkaProducer,
+		cfg.KafkaRegistrationTopic,
+		cfg.OutboxPollInterval,
+		cfg.OutboxBatchSize,
+		logger,
+	)
+
+	pubCtx, stopPublisher := context.WithCancel(context.Background())
+	pubDone := make(chan struct{})
+	go func() {
+		defer close(pubDone)
+		outboxPublisher.Run(pubCtx)
+	}()
+
+	defer func() {
+		stopPublisher()
+		<-pubDone
+	}()
+
+	//kafka part end
 	router := handler.NewRouter(logger, cfg.RequestTimeout, healthHandler, workshopHandler, registrationHandler)
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -89,6 +122,10 @@ func run() error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("graceful shutdown failed: %w", err)
 	}
+
+	stopPublisher()
+	<-pubDone
+
 	logger.Info("server stopped cleanly")
 	return nil
 }
