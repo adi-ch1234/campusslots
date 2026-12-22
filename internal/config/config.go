@@ -21,6 +21,7 @@ type Config struct {
 	KafkaRegistrationTopic string
 	OutboxPollInterval     time.Duration
 	OutboxBatchSize        int
+	KafkaConsumerGroup     string
 }
 
 func Load() (Config, error) {
@@ -53,6 +54,7 @@ func Load() (Config, error) {
 		OutboxPollInterval:     outboxPollInterval,
 		OutboxBatchSize:        outboxBatchSize,
 		RequestTimeout:         timeout,
+		KafkaConsumerGroup:     getEnv("KAFKA_CONSUMER_GROUP", "campusslots-notification-worker"),
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
