@@ -2,17 +2,18 @@ package outbox
 
 import (
 	"context"
+	"github.com/adi-ch1234/campusslots/internal/domain"
+	"github.com/adi-ch1234/campusslots/internal/telemetry"
 	"log/slog"
 	"strconv"
 	"time"
-
-	"github.com/adi-ch1234/campusslots/internal/domain"
 )
 
 type OutboxStore interface {
 	FetchPending(ctx context.Context, limit int) ([]domain.OutboxEvent, error)
 	MarkPublished(ctx context.Context, id int64) error
 	RecordFailure(ctx context.Context, id int64, errMsg string) error
+	CountPending(ctx context.Context) (int64, error)
 }
 
 type EventProducer interface {
@@ -26,6 +27,7 @@ type Publisher struct {
 	pollInterval time.Duration
 	batchSize    int
 	logger       *slog.Logger
+	metrics      *telemetry.APIMetrics
 }
 
 func NewPublisher(
@@ -35,6 +37,7 @@ func NewPublisher(
 	pollInterval time.Duration,
 	batchSize int,
 	logger *slog.Logger,
+	metrics *telemetry.APIMetrics,
 ) *Publisher {
 	if pollInterval <= 0 {
 		pollInterval = time.Second
@@ -53,6 +56,7 @@ func NewPublisher(
 		pollInterval: pollInterval,
 		batchSize:    batchSize,
 		logger:       logger,
+		metrics:      metrics,
 	}
 }
 
@@ -89,7 +93,12 @@ func (p *Publisher) publishBatch(ctx context.Context) {
 		p.logger.Error("failed to fetch pending outbox events", "error", err)
 		return
 	}
-
+	// Fast path: table has no pending rows — update gauge without running COUNT(*).
+	if len(events) == 0 {
+		p.setPendingGauge(0)
+		return
+	}
+	defer p.refreshPendingGauge(ctx)
 	for _, ev := range events {
 		if ctx.Err() != nil {
 			return
@@ -107,6 +116,7 @@ func (p *Publisher) publishBatch(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			p.incFailure(ev.EventType)
 			p.logger.Warn("failed to publish outbox event to kafka",
 				"outbox_id", ev.ID,
 				"event_id", ev.EventID,
@@ -130,6 +140,7 @@ func (p *Publisher) publishBatch(ctx context.Context) {
 		err := p.store.MarkPublished(markCtx, ev.ID)
 		cancel()
 		if err != nil {
+			p.incFailure(ev.EventType)
 			p.logger.Error("published to kafka but failed to mark outbox row published",
 				"outbox_id", ev.ID,
 				"event_id", ev.EventID,
@@ -137,7 +148,7 @@ func (p *Publisher) publishBatch(ctx context.Context) {
 			)
 			continue
 		}
-
+		p.incPublished(ev.EventType)
 		p.logger.Info("published outbox event",
 			"outbox_id", ev.ID,
 			"event_id", ev.EventID,
@@ -145,4 +156,35 @@ func (p *Publisher) publishBatch(ctx context.Context) {
 			"aggregate_id", ev.AggregateID,
 		)
 	}
+}
+func (p *Publisher) incPublished(eventType string) {
+	if p.metrics != nil {
+		p.metrics.OutboxPublishedTotal.WithLabelValues(eventType).Inc()
+	}
+}
+func (p *Publisher) incFailure(eventType string) {
+	if p.metrics != nil {
+		p.metrics.OutboxFailuresTotal.WithLabelValues(eventType).Inc()
+	}
+}
+func (p *Publisher) setPendingGauge(count int64) {
+	if p.metrics != nil {
+		p.metrics.OutboxPendingEvents.Set(float64(count))
+	}
+}
+func (p *Publisher) refreshPendingGauge(ctx context.Context) {
+	if p.metrics == nil || ctx.Err() != nil {
+		return
+	}
+	countCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	pending, err := p.store.CountPending(countCtx)
+	if err != nil {
+		if ctx.Err() == nil {
+			p.logger.Warn("failed to refresh outbox pending gauge", "error", err)
+		}
+		return
+	}
+	p.metrics.OutboxPendingEvents.Set(float64(pending))
 }

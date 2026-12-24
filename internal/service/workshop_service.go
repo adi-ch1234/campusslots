@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/adi-ch1234/campusslots/internal/domain"
+	"github.com/adi-ch1234/campusslots/internal/telemetry"
 )
 
 type WorkshopRepository interface {
@@ -24,16 +25,18 @@ type WorkshopCache interface {
 }
 
 type WorkshopService struct {
-	repo   WorkshopRepository
-	cache  WorkshopCache
-	logger *slog.Logger
+	repo    WorkshopRepository
+	cache   WorkshopCache
+	logger  *slog.Logger
+	metrics *telemetry.APIMetrics
 }
 
-func NewWorkshopService(repo WorkshopRepository, cache WorkshopCache, logger *slog.Logger) *WorkshopService {
+func NewWorkshopService(repo WorkshopRepository, cache WorkshopCache, logger *slog.Logger, metrics *telemetry.APIMetrics) *WorkshopService {
 	return &WorkshopService{
-		repo:   repo,
-		cache:  cache,
-		logger: logger,
+		repo:    repo,
+		cache:   cache,
+		logger:  logger,
+		metrics: metrics,
 	}
 }
 
@@ -42,17 +45,23 @@ func (s *WorkshopService) List(ctx context.Context) ([]domain.Workshop, error) {
 		cached, hit, err := s.cache.GetList(ctx)
 		if err != nil {
 			s.logger.Warn("workshop cache read failed; falling back to database", "error", err)
+			s.recordCacheMetric("get", "error")
 		} else if hit {
+			s.recordCacheMetric("get", "hit")
 			return cached, nil
 		}
 	}
+	s.recordCacheMetric("get", "miss")
 	workshops, err := s.repo.List(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if s.cache != nil {
 		if err := s.cache.SetList(ctx, workshops); err != nil {
+			s.recordCacheMetric("set", "error")
 			s.logger.Warn("Workshop cache right failed", "error", err)
+		} else {
+			s.recordCacheMetric("set", "ok")
 		}
 	}
 	return workshops, nil
@@ -65,15 +74,17 @@ func (s *WorkshopService) GetByID(ctx context.Context, id int64) (domain.Worksho
 	if s.cache != nil {
 		cached, hit, err := s.cache.GetByID(ctx, id)
 		if err != nil {
+			s.recordCacheMetric("get", "error")
 			s.logger.Warn("workshop detail cache read failed; falling back to database",
 				"workshop_id", id,
 				"error", err,
 			)
 		} else if hit {
+			s.recordCacheMetric("get", "hit")
 			return cached, nil
 		}
 	}
-
+	s.recordCacheMetric("get", "miss")
 	workshop, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return domain.Workshop{}, err
@@ -81,10 +92,13 @@ func (s *WorkshopService) GetByID(ctx context.Context, id int64) (domain.Worksho
 
 	if s.cache != nil {
 		if err := s.cache.SetByID(ctx, workshop); err != nil {
+			s.recordCacheMetric("set", "error")
 			s.logger.Warn("workshop detail cache write failed",
 				"workshop_id", id,
 				"error", err,
 			)
+		} else {
+			s.recordCacheMetric("set", "ok")
 		}
 	}
 
@@ -126,9 +140,17 @@ func (s *WorkshopService) InvalidateWorkshop(ctx context.Context, workshopID int
 		return
 	}
 	if err := s.cache.Invalidate(ctx, workshopID); err != nil {
+		s.recordCacheMetric("invalidate", "error")
 		s.logger.Warn("workshop cache invalidation failed",
 			"workshop_id", workshopID,
 			"error", err,
 		)
 	}
+	s.recordCacheMetric("invalidate", "ok")
+}
+func (s *WorkshopService) recordCacheMetric(operation, result string) {
+	if s.metrics == nil {
+		return
+	}
+	s.metrics.CacheRequestsTotal.WithLabelValues(operation, result).Inc()
 }

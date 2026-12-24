@@ -22,6 +22,7 @@ type Config struct {
 	OutboxPollInterval     time.Duration
 	OutboxBatchSize        int
 	KafkaConsumerGroup     string
+	WorkerMetricsAddr      string
 }
 
 func Load() (Config, error) {
@@ -30,6 +31,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+
 	kafkaBrokersRaw := getEnv("KAFKA_BROKERS", "127.0.0.1:9092")
 	kafkaBrokers := splitCSV(kafkaBrokersRaw)
 	if len(kafkaBrokers) == 0 {
@@ -55,6 +57,7 @@ func Load() (Config, error) {
 		OutboxBatchSize:        outboxBatchSize,
 		RequestTimeout:         timeout,
 		KafkaConsumerGroup:     getEnv("KAFKA_CONSUMER_GROUP", "campusslots-notification-worker"),
+		WorkerMetricsAddr:      getEnv("WORKER_METRICS_ADDR", ":8081"),
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err

@@ -53,9 +53,10 @@ func run() error {
 	}
 	defer redisClient.Close()
 	// 3. Wire repositories -> services -> handlers -> router
+	apiMetrics := telemetry.NewAPIMetrics()
 	workshopRepo := repository.NewWorkshopRepository(pgPool)
 	workshopCache := repository.NewWorkshopCache(redisClient)
-	workshopSvc := service.NewWorkshopService(workshopRepo, workshopCache, logger)
+	workshopSvc := service.NewWorkshopService(workshopRepo, workshopCache, logger, apiMetrics)
 
 	registrationRepo := repository.NewRegistrationRepository(pgPool)
 	registrationSvc := service.NewRegistrationService(registrationRepo, workshopSvc)
@@ -79,6 +80,7 @@ func run() error {
 		cfg.OutboxPollInterval,
 		cfg.OutboxBatchSize,
 		logger,
+		apiMetrics,
 	)
 
 	pubCtx, stopPublisher := context.WithCancel(context.Background())
@@ -94,7 +96,7 @@ func run() error {
 	}()
 
 	//kafka part end
-	router := handler.NewRouter(logger, cfg.RequestTimeout, healthHandler, workshopHandler, registrationHandler)
+	router := handler.NewRouter(logger, cfg.RequestTimeout, healthHandler, workshopHandler, registrationHandler, apiMetrics)
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,

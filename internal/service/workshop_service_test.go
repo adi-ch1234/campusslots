@@ -166,7 +166,7 @@ func TestWorkshopService_Create_Validation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &fakeWorkshopRepo{}
 			cache := &fakeWorkshopCache{}
-			svc := NewWorkshopService(repo, cache, discardLogger())
+			svc := NewWorkshopService(repo, cache, discardLogger(),nil)
 
 			_, err := svc.Create(context.Background(), tc.input)
 			if !errors.Is(err, domain.ErrInvalidInput) {
@@ -201,7 +201,7 @@ func TestWorkshopService_Create_DefaultsStatusAndInvalidatesCache(t *testing.T) 
 		},
 	}
 	cache := &fakeWorkshopCache{}
-	svc := NewWorkshopService(repo, cache, discardLogger())
+	svc := NewWorkshopService(repo, cache, discardLogger(),nil)
 
 	got, err := svc.Create(context.Background(), domain.CreateWorkshopInput{
 		Title:    "  Intro to Go  ",
@@ -244,7 +244,7 @@ func TestWorkshopService_List_CacheAside(t *testing.T) {
 				return sample, true, nil
 			},
 		}
-		svc := NewWorkshopService(repo, cache, discardLogger())
+		svc := NewWorkshopService(repo, cache, discardLogger(),nil)
 
 		got, err := svc.List(context.Background())
 		if err != nil {
@@ -265,7 +265,7 @@ func TestWorkshopService_List_CacheAside(t *testing.T) {
 			},
 		}
 		cache := &fakeWorkshopCache{} // default GetList returns (nil, false, nil) -> cache miss
-		svc := NewWorkshopService(repo, cache, discardLogger())
+		svc := NewWorkshopService(repo, cache, discardLogger(),nil)
 
 		got, err := svc.List(context.Background())
 		if err != nil {
@@ -293,7 +293,7 @@ func TestWorkshopService_List_CacheAside(t *testing.T) {
 				return nil, false, errors.New("dial tcp 127.0.0.1:6379: connection refused")
 			},
 		}
-		svc := NewWorkshopService(repo, cache, discardLogger())
+		svc := NewWorkshopService(repo, cache, discardLogger(),nil)
 
 		got, err := svc.List(context.Background())
 		if err != nil {
