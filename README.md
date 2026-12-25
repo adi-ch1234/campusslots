@@ -1,6 +1,6 @@
 # CampusSlots
 
-[![CI](https://github.com/adi-ch1234/campusslots/actions/workflows/ci.yml/badge.svg)](https://github.com/adi-ch1234/campusslots/actions/workflows/ci.yml)
+[![CI](https://github.com/adi-ch1234/campusslots/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adi-ch1234/campusslots/actions/workflows/ci.yml)
 
 **CampusSlots** is a concurrency-safe, event-driven workshop seat-booking backend written in **Go**. It is engineered to guarantee **zero overbooking** under flash-sale write contention, **idempotent request retries**, **fail-fast Redis cache degradation**, **at-least-once event delivery with idempotent consumption**, and **out-of-the-box Prometheus + Grafana observability**.
 
@@ -16,7 +16,7 @@ Client ──► HTTP Mux ──┼──► WorkshopService ──┬──► 
           (Metrics,   │                      └──► PostgreSQL             │
            Recovery,  │                                                  │
            Logging,   ├──► RegistrationService ──► PostgreSQL ACID TX    │
-           Timeout)   │      (SELECT ... FOR UPDATE row lock             │
+           Timeout)   │      (atomic seat UPDATE / FOR UPDATE lock       │
                       │       + idempotency_keys + outbox_events)        │
                       │                                                  │
                       │    OutboxPublisher (background goroutine)        │
@@ -41,11 +41,11 @@ Client ──► HTTP Mux ──┼──► WorkshopService ──┬──► 
 
 ### Core Engineering Guarantees
 
-* **Zero Overbooking Under Contention:** Seat booking acquires a row-level lock (`SELECT ... FOR UPDATE`) on the target workshop inside a PostgreSQL transaction, atomically verifying `available_seats > 0`, inserting the registration, and decrementing capacity.
-* **Request Idempotency:** `POST /v1/registrations` requires an `Idempotency-Key` header hashed against the request payload. Safe client retries return the original `registration_id` without double-decrementing seats; reusing a key with a different payload returns `409 Conflict`.
-* **Cache-Aside & Fail-Fast Degradation:** `WorkshopService` caches workshop reads in Redis and invalidates keys *outside* database transactions (only when seat counts actually change). Redis operations are capped with a `200ms` child-context budget and zero retries (`MaxRetries: -1`) so a Redis outage never exhausts the `5s` HTTP request timeout—reads fall back cleanly to PostgreSQL with `0.00%` request failures.
+* **Zero Overbooking & Deadlock-Free Concurrency:** Seat booking executes an atomic conditional `UPDATE workshops SET available_seats = available_seats - 1 ... WHERE status = 'OPEN' AND available_seats > 0` inside a PostgreSQL transaction (acquiring an implicit row lock in a single statement), while cancellations acquire an explicit `SELECT ... FOR UPDATE` on `workshops` first so both paths lock tables in identical order (`workshops` → `registrations`) with zero deadlocks.
+* **Request Idempotency:** `POST /v1/registrations` supports an optional `Idempotency-Key` header (explicitly blank values are rejected with `400 Bad Request`) hashed against the request payload. Safe client retries return the original `registration_id` (`201 Created`) without double-decrementing seats; reusing a key with a different payload returns `409 Conflict`.
+* **Cache-Aside & Fail-Fast Degradation:** `WorkshopService` caches workshop reads in Redis and invalidates keys *outside* database transactions (only when seat counts actually change). Redis operations are capped with a `200ms` child-context budget, zero command retries (`MaxRetries: -1`), and `DialerRetries: 1` so a Redis outage never exhausts the `5s` HTTP request timeout—reads fall back cleanly to PostgreSQL with `0.00%` request failures.
 * **Transactional Outbox & Idempotent Kafka Worker:** State changes and `outbox_events` inserts commit atomically in one PostgreSQL transaction. A background publisher forwards pending rows to Kafka (`franz-go`) keyed by `registration_id` for per-aggregate ordering. `cmd/worker` uses manual offset commits, exponential backoff for transient DB errors, poison-pill isolation, and atomic deduplication via `INSERT INTO processed_events ... ON CONFLICT DO NOTHING`.
-* **Observability as Code:** Isolated Prometheus registries expose bounded-cardinality HTTP metrics (`r.Pattern` / `mux.Handler`), Redis cache hit ratios, live outbox backlog gauges, and worker outcomes—automatically wired into an 8-panel Grafana dashboard.
+* **Observability as Code:** Isolated Prometheus registries expose bounded-cardinality HTTP metrics (`mux.Handler` / `r.Pattern`), Redis cache hit ratios, live outbox backlog gauges, and worker outcomes—automatically wired into an 8-panel Grafana dashboard.
 
 ---
 
@@ -55,7 +55,7 @@ Client ──► HTTP Mux ──┼──► WorkshopService ──┬──► 
 | :--- | :--- |
 | Language & HTTP | Go 1.27 (`net/http`, `slog`, Handler → Service → Repository) |
 | Primary Database | PostgreSQL 16 (`pgx/v5`, `golang-migrate`) |
-| Caching | Redis (`go-redis/v9`) |
+| Caching | Redis 7 (`go-redis/v9`) |
 | Event Streaming | Apache Kafka 4.2 (KRaft mode, `franz-go`) |
 | Observability | Prometheus (`client_golang`), Auto-provisioned Grafana |
 | Testing & Load | `go test -race` (in-memory unit + real Postgres concurrency tests), `k6` |
@@ -69,7 +69,7 @@ Client ──► HTTP Mux ──┼──► WorkshopService ──┬──► 
 campusslots/
 ├── cmd/
 │   ├── api/                 # HTTP server + OutboxPublisher entrypoint (:8080)
-│   └── worker/              # Kafka consumer + worker metrics server (:8081)
+│   └── worker/              # Kafka consumer + worker metrics/probes server (:8081)
 ├── internal/
 │   ├── config/              # Typed environment variable loader
 │   ├── database/            # pgxpool & fail-fast go-redis client initialization
@@ -79,8 +79,7 @@ campusslots/
 │   ├── outbox/              # Background outbox poller & publisher
 │   ├── repository/          # PostgreSQL repos, Redis workshop cache & concurrency integration tests
 │   ├── service/             # Business logic, cache-aside orchestration & unit tests
-│   ├── telemetry/           # Structured slog logger & isolated Prometheus registries
-│   └── worker/              # Worker event processing logic
+│   └── telemetry/           # Structured slog logger & isolated Prometheus registries
 ├── migrations/              # Ordered SQL up/down migrations & seed.sql
 ├── observability/
 │   ├── prometheus/          # Prometheus scrape config
@@ -123,16 +122,16 @@ docker compose ps
 
 Expected status:
 * `campusslots-migrate` & `campusslots-kafka-init` → `Exited (0)`
-* `campusslots-postgres`, `campusslots-api`, `campusslots-worker` → `Up (healthy)`
-* `campusslots-redis`, `campusslots-kafka`, `campusslots-prometheus`, `campusslots-grafana` → `Up`
+* `campusslots-postgres`, `campusslots-redis`, `campusslots-kafka`, `campusslots-api`, `campusslots-worker` → `Up (healthy)`
+* `campusslots-prometheus`, `campusslots-grafana` → `Up`
 
 #### Service Endpoints
 
 | Service | URL | Credentials / Notes |
 | :--- | :--- | :--- |
-| API Base & Health | `http://localhost:8080/health` | Returns `200 OK` |
+| API Liveness & Readiness | `http://localhost:8080/healthz`, `http://localhost:8080/readyz` | `/readyz` pings PostgreSQL (`200` or `503`) |
 | API Prometheus Metrics | `http://localhost:8080/metrics` | `campusslots_http_*`, `cache_*`, `outbox_*` |
-| Worker Health & Metrics | `http://localhost:8081/metrics` | `campusslots_worker_*` |
+| Worker Probes & Metrics | `http://localhost:8081/healthz`, `/readyz`, `/metrics` | `campusslots_worker_*` |
 | Prometheus Targets UI | `http://localhost:9090/targets` | Both `api:8080` & `worker:8081` should be `UP` |
 | Grafana Dashboard | `http://localhost:3000` | Login: `admin` / `admin` → **Dashboards → CampusSlots** |
 
@@ -185,21 +184,24 @@ If you want to iterate on Go code directly with `go run`:
 
 | Method | Endpoint | Headers | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/health` | — | Service health check |
+| `GET` | `/healthz` | — | Liveness check (`200 OK`) |
+| `GET` | `/readyz` | — | Readiness check (verifies PostgreSQL connectivity; `200` or `503`) |
 | `GET` | `/metrics` | — | Prometheus metrics scrape endpoint |
 | `POST` | `/v1/workshops` | `Content-Type: application/json` | Create a new workshop |
 | `GET` | `/v1/workshops` | — | List workshops (Redis cache-aside) |
 | `GET` | `/v1/workshops/{id}` | — | Get workshop details (Redis cache-aside) |
-| `POST` | `/v1/registrations` | `Content-Type: application/json`, `Idempotency-Key` | Book a seat (`201` created, `200` replay, `409` full/duplicate/conflict) |
+| `POST` | `/v1/registrations` | `Content-Type: application/json`, `Idempotency-Key` *(optional)* | Book a seat (`201` created/idempotent replay, `409` full/duplicate/conflict) |
+| `GET` | `/v1/students/{id}/registrations` | — | List all registrations (active and cancelled) for a student |
 | `DELETE` | `/v1/registrations/{id}` | — | Cancel a registration and restore seat idempotently |
 
 ---
 
 ### End-to-End Walkthrough (`curl`)
 
-#### 1. Verify API Health
+#### 1. Verify API Liveness & Readiness
 ```bash
-curl -i http://localhost:8080/health
+curl -i http://localhost:8080/healthz
+curl -i http://localhost:8080/readyz
 ```
 
 #### 2. Seed Sample Students in PostgreSQL
@@ -246,9 +248,9 @@ curl -i -X POST http://localhost:8080/v1/registrations \
     "workshop_id": 1
   }'
 ```
-Returns **`201 Created`** with the new registration `id` (e.g., `1`), decrements `available_seats` from `2` to `1`, invalidates the Redis cache for workshop `1`, and writes a `registration.created` outbox event.
+Returns **`201 Created`** with the new `registration_id` (e.g., `1`), decrements `available_seats` from `2` to `1`, invalidates the Redis cache for workshop `1`, and writes a `registration.created` outbox event.
 
-#### 6. Verify Idempotent Replay & Conflict Protection
+#### 6. Verify Idempotent Replay, Student Listing & Conflict Protection
 ```bash
 # Exact retry with the same Idempotency-Key -> returns original registration (no double booking)
 curl -i -X POST http://localhost:8080/v1/registrations \
@@ -267,6 +269,9 @@ curl -i -X POST http://localhost:8080/v1/registrations \
     "student_id": 2,
     "workshop_id": 1
   }'
+
+# List registrations for student 1
+curl -s http://localhost:8080/v1/students/1/registrations
 ```
 
 #### 7. Verify Asynchronous Outbox → Kafka → Worker Delivery
@@ -414,7 +419,7 @@ docker compose start redis
 | `APP_ENV` | `development` | Environment mode (`development` or `production`; switches `slog` format) |
 | `LOG_LEVEL` | `INFO` | Minimum log level (`DEBUG`, `INFO`, `WARN`, `ERROR`) |
 | `HTTP_ADDR` | `:8080` | Listen address for `cmd/api` |
-| `WORKER_METRICS_ADDR` | `:8081` | Listen address for `cmd/worker` `/metrics` and `/health` |
+| `WORKER_METRICS_ADDR` | `:8081` | Listen address for `cmd/worker` `/metrics`, `/healthz`, and `/readyz` |
 | `REQUEST_TIMEOUT` | `5s` | Per-request context deadline enforced by HTTP middleware |
 | `DATABASE_URL` | `postgres://...` | PostgreSQL connection string |
 | `REDIS_ADDR` | `127.0.0.1:6379` | Redis server address (`redis:6379` inside Docker) |

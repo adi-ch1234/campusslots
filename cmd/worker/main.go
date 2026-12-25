@@ -47,11 +47,20 @@ func run() error {
 	//here i am doing the metrics part
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", workerMetrics.Handler())
-	metricsMux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+	metricsMux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-
+	metricsMux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := pgPool.Ping(pingCtx); err != nil {
+			http.Error(w, "database unavailable\n", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready\n"))
+	})
 	metricsSrv := &http.Server{
 		Addr:              cfg.WorkerMetricsAddr,
 		Handler:           metricsMux,

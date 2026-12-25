@@ -15,20 +15,33 @@ type statusRecorder struct {
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
-	if !sr.wroteHeader {
-		sr.statusCode = code
-		sr.wroteHeader = true
+	if sr.wroteHeader {
+		return
 	}
-	sr.ResponseWriter.WriteHeader(sr.statusCode)
+	sr.statusCode = code
+	sr.wroteHeader = true
+	sr.ResponseWriter.WriteHeader(code)
 }
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	return sr.ResponseWriter.Write(b)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 func RequestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{
 			ResponseWriter: w,
-			statusCode:     200,
+			statusCode:     http.StatusOK,
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(rec, r)
 		logger.Info("http request",
 			"method", r.Method,
 			"path", r.URL.Path,
@@ -37,6 +50,7 @@ func RequestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 		)
 	})
 }
+
 func Recover(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -52,8 +66,8 @@ func Recover(logger *slog.Logger, next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
-
 }
+
 func Timeout(d time.Duration, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), d)

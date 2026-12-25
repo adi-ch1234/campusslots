@@ -26,7 +26,7 @@ func (h *HealthHandler) Readyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := h.db.Ping(ctx); err != nil {
-		WriteError(w, 500, "DATABASE_UNAVAILABLE", "Database is not reachable")
+		WriteError(w, 503, "DATABASE_UNAVAILABLE", "Database is not reachable")
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]string{

@@ -49,9 +49,11 @@ func (s *WorkshopService) List(ctx context.Context) ([]domain.Workshop, error) {
 		} else if hit {
 			s.recordCacheMetric("get", "hit")
 			return cached, nil
+		} else {
+			s.recordCacheMetric("get", "miss")
 		}
 	}
-	s.recordCacheMetric("get", "miss")
+
 	workshops, err := s.repo.List(ctx)
 	if err != nil {
 		return nil, err
@@ -59,7 +61,7 @@ func (s *WorkshopService) List(ctx context.Context) ([]domain.Workshop, error) {
 	if s.cache != nil {
 		if err := s.cache.SetList(ctx, workshops); err != nil {
 			s.recordCacheMetric("set", "error")
-			s.logger.Warn("Workshop cache right failed", "error", err)
+			s.logger.Warn("Workshop cache write failed", "error", err)
 		} else {
 			s.recordCacheMetric("set", "ok")
 		}
@@ -82,9 +84,11 @@ func (s *WorkshopService) GetByID(ctx context.Context, id int64) (domain.Worksho
 		} else if hit {
 			s.recordCacheMetric("get", "hit")
 			return cached, nil
+		} else {
+			s.recordCacheMetric("get", "miss")
 		}
 	}
-	s.recordCacheMetric("get", "miss")
+
 	workshop, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return domain.Workshop{}, err
@@ -145,6 +149,7 @@ func (s *WorkshopService) InvalidateWorkshop(ctx context.Context, workshopID int
 			"workshop_id", workshopID,
 			"error", err,
 		)
+		return
 	}
 	s.recordCacheMetric("invalidate", "ok")
 }
