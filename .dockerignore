@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+loadtest
+observability
+README.md
+*.md
+*.exe
+*.test
+tmp/

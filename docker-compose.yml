@@ -95,6 +95,104 @@ services:
       - prometheus
     restart: unless-stopped
 
+  migrate:
+    image: migrate/migrate:v4.18.2
+    container_name: campusslots-migrate
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://campusslots:campusslots_dev@postgres:5432/campusslots?sslmode=disable"
+      - "up"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  kafka-init:
+    image: apache/kafka:4.2.2
+    container_name: campusslots-kafka-init
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list >/dev/null 2>&1; do
+          echo "Waiting for Kafka..."
+          sleep 2
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --create --if-not-exists \
+          --topic registration.events \
+          --partitions 3 \
+          --replication-factor 1
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: api
+    container_name: campusslots-api
+    ports:
+      - "8080:8080"
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: info
+      HTTP_ADDR: ":8080"
+      REQUEST_TIMEOUT: "5s"
+      DATABASE_URL: "postgres://campusslots:campusslots_dev@postgres:5432/campusslots?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:19092"
+      KAFKA_REGISTRATION_TOPIC: "registration.events"
+      OUTBOX_POLL_INTERVAL: "1s"
+      OUTBOX_BATCH_SIZE: "50"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: worker
+    container_name: campusslots-worker
+    ports:
+      - "8081:8081"
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: info
+      DATABASE_URL: "postgres://campusslots:campusslots_dev@postgres:5432/campusslots?sslmode=disable"
+      KAFKA_BROKERS: "kafka:19092"
+      KAFKA_REGISTRATION_TOPIC: "registration.events"
+      KAFKA_CONSUMER_GROUP: "campusslots-notification-worker"
+      WORKER_METRICS_ADDR: ":8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   kafka_data:
